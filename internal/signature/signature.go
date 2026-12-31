@@ -36,6 +36,7 @@ func NewRegistry() *Registry {
 			"shopify": Shopify{},
 			"slack":   Slack{},
 			"linear":  Linear{},
+			"resend":  Resend{},
 		},
 	}
 }

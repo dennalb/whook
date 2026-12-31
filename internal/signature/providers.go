@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Stripe verifies the Stripe-Signature header. The signed payload is
@@ -104,6 +106,95 @@ func (Linear) Verify(secret []byte, req Request) error {
 		return ErrInvalid
 	}
 	if !hmacEqual(secret, req.Body, sig) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// resendTimestampTolerance is the allowed clock skew for a Resend/Svix
+// timestamp, matching the official Svix libraries.
+const resendTimestampTolerance = 5 * time.Minute
+
+// Resend verifies Resend webhooks, which are signed with Svix (Standard
+// Webhooks). The signed payload is "{id}.{timestamp}.{body}". The HMAC key is
+// the base64-decoded secret after an optional "whsec_" prefix. Signatures live
+// in svix-signature (or webhook-signature) as space-separated "v1,<base64>"
+// values; any matching v1 signature is accepted.
+type Resend struct{}
+
+func (Resend) Verify(secret []byte, req Request) error {
+	id, ts, sig := resendHeaders(req.Headers)
+	if id == "" || ts == "" || sig == "" {
+		return ErrInvalid
+	}
+	if err := checkResendTimestamp(ts); err != nil {
+		return ErrInvalid
+	}
+
+	key, err := resendKey(secret)
+	if err != nil {
+		return ErrInvalid
+	}
+
+	signed := make([]byte, 0, len(id)+len(ts)+len(req.Body)+2)
+	signed = append(signed, id...)
+	signed = append(signed, '.')
+	signed = append(signed, ts...)
+	signed = append(signed, '.')
+	signed = append(signed, req.Body...)
+
+	mac := hmac.New(sha256.New, key)
+	mac.Write(signed)
+	expected := mac.Sum(nil)
+
+	for part := range strings.FieldsSeq(sig) {
+		version, encoded, ok := strings.Cut(part, ",")
+		if !ok || version != "v1" || encoded == "" {
+			continue
+		}
+		got, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			continue
+		}
+		if hmac.Equal(expected, got) {
+			return nil
+		}
+	}
+	return ErrInvalid
+}
+
+// resendHeaders returns the Svix headers, falling back to the Standard
+// Webhooks names when the branded set is incomplete.
+func resendHeaders(headers map[string][]string) (id, ts, sig string) {
+	id = header(headers, "svix-id")
+	ts = header(headers, "svix-timestamp")
+	sig = header(headers, "svix-signature")
+	if id != "" && ts != "" && sig != "" {
+		return id, ts, sig
+	}
+	return header(headers, "webhook-id"), header(headers, "webhook-timestamp"), header(headers, "webhook-signature")
+}
+
+func resendKey(secret []byte) ([]byte, error) {
+	raw := strings.TrimPrefix(string(secret), "whsec_")
+	key, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) == 0 {
+		return nil, ErrInvalid
+	}
+	return key, nil
+}
+
+func checkResendTimestamp(ts string) error {
+	unix, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return ErrInvalid
+	}
+	t := time.Unix(unix, 0)
+	now := time.Now()
+	if now.Sub(t) > resendTimestampTolerance || t.After(now.Add(resendTimestampTolerance)) {
 		return ErrInvalid
 	}
 	return nil

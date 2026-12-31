@@ -6,7 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/edaywalid/whook/internal/signature"
 )
@@ -178,6 +181,166 @@ func TestLinearVerify(t *testing.T) {
 	}
 }
 
+func resendSign(secret, id, ts string, body []byte) string {
+	key, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(secret, "whsec_"))
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(id + "." + ts + "."))
+	mac.Write(body)
+	return "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestResendVerify(t *testing.T) {
+	secret := "whsec_plJ3nmyCDGBKInavdOK15jsl"
+	body := []byte(`{"event_type":"ping","data":{"success":true}}`)
+	id := "msg_loFOjxBNrRLzqYUf"
+	now := strconv.FormatInt(time.Now().Unix(), 10)
+	good := resendSign(secret, id, now, body)
+
+	// Official Svix example: HMAC is correct, but the timestamp is historical
+	// and must fail the freshness check.
+	officialTS := "1731705121"
+	officialSig := "v1,rAvfW3dJ/X/qxhsaXPOyyCGmRKsaKWcsNccKXlIktD0="
+	if got := resendSign(secret, id, officialTS, body); got != officialSig {
+		t.Fatalf("official Svix vector mismatch: got %s", got)
+	}
+
+	stale := strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)
+	future := strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10)
+	staleSig := resendSign(secret, id, stale, body)
+	futureSig := resendSign(secret, id, future, body)
+
+	tests := []struct {
+		name    string
+		secret  []byte
+		headers map[string][]string
+		body    []byte
+		wantErr bool
+	}{
+		{
+			name:   "valid signature",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {now},
+				"svix-signature": {good},
+			},
+			body: body,
+		},
+		{
+			name:   "standard webhooks headers accepted",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"webhook-id":        {id},
+				"webhook-timestamp": {now},
+				"webhook-signature": {good},
+			},
+			body: body,
+		},
+		{
+			name:   "secret without prefix accepted",
+			secret: []byte("plJ3nmyCDGBKInavdOK15jsl"),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {now},
+				"svix-signature": {good},
+			},
+			body: body,
+		},
+		{
+			name:   "second v1 signature accepted",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {now},
+				"svix-signature": {"v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= " + good},
+			},
+			body: body,
+		},
+		{
+			name:   "modified body rejected",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {now},
+				"svix-signature": {good},
+			},
+			body:    []byte(`{"tampered":true}`),
+			wantErr: true,
+		},
+		{
+			name:   "missing headers rejected",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id": {id},
+			},
+			body:    body,
+			wantErr: true,
+		},
+		{
+			name:   "stale timestamp rejected",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {stale},
+				"svix-signature": {staleSig},
+			},
+			body:    body,
+			wantErr: true,
+		},
+		{
+			name:   "future timestamp rejected",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {future},
+				"svix-signature": {futureSig},
+			},
+			body:    body,
+			wantErr: true,
+		},
+		{
+			name:   "official historical vector rejected as stale",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {officialTS},
+				"svix-signature": {officialSig},
+			},
+			body:    body,
+			wantErr: true,
+		},
+		{
+			name:   "unknown signature version rejected",
+			secret: []byte(secret),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {now},
+				"svix-signature": {"v2," + good[3:]},
+			},
+			body:    body,
+			wantErr: true,
+		},
+		{
+			name:   "invalid secret rejected",
+			secret: []byte("not-base64"),
+			headers: map[string][]string{
+				"svix-id":        {id},
+				"svix-timestamp": {now},
+				"svix-signature": {good},
+			},
+			body:    body,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := signature.Resend{}.Verify(tt.secret, signature.Request{Headers: tt.headers, Body: tt.body})
+			assertErr(t, err, tt.wantErr)
+		})
+	}
+}
+
 func TestRegistry(t *testing.T) {
 	reg := signature.NewRegistry()
 
@@ -191,6 +354,12 @@ func TestRegistry(t *testing.T) {
 		err := reg.Verify("twilio", nil, signature.Request{})
 		if !errors.Is(err, signature.ErrUnknownProvider) {
 			t.Fatalf("expected ErrUnknownProvider, got %v", err)
+		}
+	})
+
+	t.Run("resend is registered", func(t *testing.T) {
+		if !reg.Has("resend") {
+			t.Fatal("expected resend verifier to be registered")
 		}
 	})
 }
